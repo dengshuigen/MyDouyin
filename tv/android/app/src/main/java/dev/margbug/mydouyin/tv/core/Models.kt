@@ -96,6 +96,8 @@ class Mode private constructor(
         val LIVE: Mode = builtin("live", "MyLive", "聚合直播", 0xFF10B981, false, R.drawable.mode_live)
         val FANQIE: Mode = builtin("fanqie", "MyFanqie", "番茄小说", 0xFFFA541C, false, R.drawable.mode_fanqie)
         val XIMALAYA: Mode = builtin("ximalaya", "MyXimalaya", "喜马拉雅", 0xFFF86442, false, R.drawable.mode_ximalaya)
+        // Keep the legacy icon and reader identity. The market now controls membership via /modes.
+        val WEREAD: Mode = builtin("weread", "MyWXRead", "微信读书", 0xFF1E88E5, false, R.drawable.mode_weread)
         val DONGPIAN: Mode = builtin("dongpian", "MyDongpian", "懂片帝", 0xFF6366F1, false, R.drawable.mode_dongpian)
 
         /** Canonical built-in mode list in default order. */
@@ -420,6 +422,19 @@ data class PlayActions(
     val shareCount: Long = 0,
 )
 
+/**
+ * A stretch of a video SponsorBlock marked (#758): [action] skip or mute over [startSec]..[endSec], poi a
+ * highlight at [startSec], full the whole video. [category] is SponsorBlock's (sponsor, intro, outro, ...).
+ */
+@Serializable
+data class SkipSegment(
+    val id: String,
+    val category: String,
+    val action: String,
+    val startSec: Double,
+    val endSec: Double,
+)
+
 @Serializable
 data class Chapter(val title: String, val startSec: Int, val endSec: Int = 0, val cover: String = "")
 
@@ -464,6 +479,8 @@ data class PlaySession(
     val videoCodec: String = "",
     /** Where the seek preview frames come from ([SeekPreview]), "" when there are none (#861). */
     val seekPreviewEndpoint: String = "",
+    /** The stretches the SponsorBlock community marked (YouTube, #758), to skip or color on the bar. */
+    val skipSegments: List<SkipSegment> = emptyList(),
 ) {
     val streamKind: StreamType
         get() = when (streamType.lowercase()) {
@@ -511,6 +528,8 @@ enum class InteractAction {
     @SerialName("follow") FOLLOW,
     @SerialName("coin") COIN,
     @SerialName("triple") TRIPLE,
+    /** 不看此频道 (YouTube, #758): the channel named by [InteractRequest.authorId] leaves the recommendations. */
+    @SerialName("block") BLOCK,
 }
 
 @Serializable
@@ -520,7 +539,31 @@ data class InteractRequest(
     val action: InteractAction,
     val on: Boolean = true,
     val authorId: String = "",
+    /** The [CollectFolder] a collect goes to; null is the mode's default (YouTube: 稍后观看). */
+    val folderId: String? = null,
 )
+
+/** YouTube's 稍后观看 playlist ID (yt.WatchLaterID), the folder a collect without one goes to. */
+const val WATCH_LATER_FOLDER = "WL"
+
+/**
+ * A folder a video can be collected into, such as one of YouTube's playlists (#758): GET
+ * /modes/{mode}/folders?id= lists them for a video, [contains] saying whether each holds it.
+ */
+@Serializable
+data class CollectFolder(
+    val id: String,
+    val title: String = "",
+    val private: Boolean = false,
+    val contains: Boolean = false,
+)
+
+@Serializable
+data class CollectFoldersResponse(val folders: List<CollectFolder> = emptyList())
+
+/** POST /modes/{mode}/folders: a new folder named [title], holding video [id] when one is given. */
+@Serializable
+data class CollectFolderCreate(val title: String, val private: Boolean = false, val id: String = "")
 
 @Serializable
 data class Comment(
@@ -698,6 +741,11 @@ data class SearchSection(
     val errorCode: String = "",
     val localType3: List<String> = emptyList(),
     val skippedType3: List<String> = emptyList(),
+    /**
+     * What a single-mode search can be narrowed by (YouTube's 上传时间/排序/类型, #758): the search's
+     * filter parameter picks an option of each group, as a feed's does.
+     */
+    val filters: List<FilterGroup> = emptyList(),
 ) {
     /** Stable key within a SearchResponse when a mode returns multiple categorized sections. */
     val sectionKey: String get() = if (kind.isEmpty()) source.id else "${source.id}:$kind"

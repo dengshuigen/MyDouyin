@@ -66,6 +66,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -204,6 +205,7 @@ fun SearchPane(vm: AppViewModel) {
                 if (locked == null) {
                     SearchScopeButton(query, submission, vm::submitSearch)
                 }
+                if (submission != null) SearchFilters(vm, submission)
                 if (submission == null) {
                     StatusMessage(if (lockedInfo != null) "输入关键词搜索 ${lockedInfo.label}，或用手机扫码输入" else "挑一个词，或者用手机扫码输入")
                 } else when (val r = submission.load) {
@@ -221,6 +223,14 @@ fun SearchPane(vm: AppViewModel) {
             }
         }
     }
+}
+
+/** A single-mode search's 筛选 (YouTube's 上传时间/排序/类型, #758), each group a row of pills; a pick searches again. */
+@Composable
+private fun SearchFilters(vm: AppViewModel, submission: SearchSubmission) {
+    val groups = submission.filterGroups
+    if (submission.mode == null || groups.isEmpty()) return
+    GridFilters(groups, submission.filter, filtersExpanded = true, toggleFilters = {}, onSelect = vm::setSearchFilter, allRows = true)
 }
 
 @Composable
@@ -700,6 +710,7 @@ private fun TouchSearchPane(vm: AppViewModel) {
                 }
                 val query = state.text.trim().ifEmpty { submission?.query.orEmpty() }
                 if (locked == null && query.isNotEmpty()) item { SearchScopeButton(query, submission, ::submit) }
+                if (submission != null) item { SearchFilters(vm, submission) }
                 if (submission != null) when (val result = submission.load) {
                     Load.Loading -> item { StatusMessage("正在搜索「${submission.query}」…") }
                     is Load.Failed -> item { ErrorPane(vm, result.error, retry = vm::retrySearch) }
@@ -736,6 +747,11 @@ fun HistoryPane(vm: AppViewModel) {
             // One button both enters and leaves 批量删除, so the focus on it stays put (#887).
             if (shown.isNotEmpty() || picks != null) {
                 PillButton(if (picks == null) "批量删除" else "完成", { if (picks == null) vm.startHistoryPicks() else vm.endHistoryPicks() })
+            }
+            if (picks == null && shown.any { it.source == Mode.YOUTUBE }) {
+                ConfirmTwice("清空 YouTube 观看记录", "再按一次确认清空", vm::clearYouTubeHistory) { label, armed, tap ->
+                    PillButton(label, tap, selected = armed)
+                }
             }
             if (picks != null) {
                 HistoryPickActions(vm, picks, shown)
@@ -1009,8 +1025,8 @@ private fun LazyListScope.generalSettingsItems(
     item {
         SettingRow(
             label = "定时关闭",
-            value = sleepTimerSettingsSummary(vm.sleepTimer.state),
-            valueColor = if (vm.sleepTimer.state.isActive) LocalAccent.current else TvColors.textDim,
+            value = sleepTimerSettingsSummary(vm.sleepTimer.state, vm.sleepSettings),
+            valueColor = if (vm.sleepTimer.state.isActive || vm.sleepSettings.daily) LocalAccent.current else TvColors.textDim,
         ) {
             vm.openSleepTimerModal()
         }
@@ -1021,6 +1037,7 @@ private fun LazyListScope.generalSettingsItems(
             vm.cycleThemeMode()
         }
     }
+    item { SettingRow("界面模式", vm.interfaceMode.label) { vm.cycleInterfaceMode() } }
     item {
         if (isTv) {
             SettingRow("播放时间显示", vm.tvPlayerClockMode.label) { vm.cycleTvPlayerClockMode() }
@@ -1035,7 +1052,7 @@ private fun LazyListScope.generalSettingsItems(
         }
     }
     item { SettingsHeader("版本与更新") }
-    item { SettingRow("当前版本", appVersionLine()) { vm.checkUpdate() } }
+    item { SettingRow("当前版本", appVersionLine(LocalContext.current)) { vm.checkUpdate() } }
     item { SettingRow("检查更新", updateLabel(vm.update)) { vm.checkUpdate() } }
     item { SettingRow("诊断信息", "查看与复制") { vm.openDiagnostics() } }
     vm.update.release?.let { release -> item(key = "update-card") { UpdateCard(vm, vm.update, release) } }
@@ -1101,6 +1118,11 @@ private fun LazyListScope.platformAccountSettingsItems(
     picksExpanded: Boolean,
     togglePicks: () -> Unit,
 ) {
+    item {
+        var marketOpen by rememberSaveable { mutableStateOf(false) }
+        SettingRow("插件市场", "安装与管理插件") { marketOpen = true }
+        if (marketOpen) TvPluginMarketDialog(vm) { marketOpen = false }
+    }
     val vis = platformSettingsVisibility(hidden, vm.modes)
     if (vis.showShortVideoQuality || vis.showShortVideoSkipLive || vis.showDouyinOptions || vis.showTikTokRegion) {
         item { SettingsHeader(shortVideoSettingsHeader(hidden)) }
@@ -1181,6 +1203,11 @@ private fun LazyListScope.platformAccountSettingsItems(
             }
         }
         item { SettingRow("YouTube 浏览布局", if (vm.youtubeList) "单列列表" else "网格") { vm.toggleYouTubeLayout() } }
+        item {
+            SettingRow("YouTube 空降助手（SponsorBlock）", if (vm.youtubeSponsorBlock) "开 · 跳过赞助、片头与片尾" else "关") {
+                vm.setYouTubeSponsorBlock(!vm.youtubeSponsorBlock)
+            }
+        }
     }
     item { SettingsHeader("网络与代理") }
     item { SettingRow("海外代理（YouTube / TikTok）", s.proxyUrl.ifEmpty { "跟随系统" } + " · 用手机修改") { vm.openPhoneRemote() } }
@@ -1334,7 +1361,7 @@ internal fun modeSupportsAccount(mode: Mode, info: ModeInfo? = null): Boolean {
     if (mode == Mode.TVBOX) return false
     if (info?.isPlugin == true || mode !in Mode.entries) {
         val caps = info?.capabilities.orEmpty()
-        return caps.isEmpty() || caps.any { it.equals("cookie_auth", ignoreCase = true) || it.equals("qr_auth", ignoreCase = true) }
+        return caps.isEmpty() || caps.any { it.equals(CAP_COOKIE_AUTH, ignoreCase = true) || it.equals(CAP_QR_LOGIN, ignoreCase = true) }
     }
     return true
 }

@@ -2,7 +2,11 @@ package dev.margbug.mydouyin.tv.player
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.SurfaceTexture
+import android.media.MediaCodecInfo.CodecProfileLevel
+import android.media.MediaFormat
 import android.os.Build
+import android.view.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -17,10 +21,15 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.pressKey
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
+import androidx.media3.common.util.Size
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import dev.margbug.mydouyin.tv.BuildConfig
 import dev.margbug.mydouyin.tv.core.CoreClient
@@ -68,7 +77,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.MediaCodecInfoBuilder
 import org.robolectric.shadows.ShadowLooper
+import org.robolectric.shadows.ShadowMediaCodecList
 import org.robolectric.shadows.ShadowToast
 
 @OptIn(ExperimentalTestApi::class)
@@ -106,10 +117,16 @@ class PlaybackStabilityAndDiagnosticsTest {
                 plays += req.id
                 requestedQualities += req.quality
                 if (req.id == "B") releaseB.await(5, TimeUnit.SECONDS)
-                val active = req.quality.ifEmpty { "80" }
-                val qualities = if (req.source != Mode.BILI) emptyList() else
-                    listOf("80" to "高清 1080P", "64" to "高清 720P", "32" to "清晰 480P").map { (id, label) -> QualityOption(id, label, id == active) }
-                val sid = if (req.source == Mode.BILI) "sid-${req.id}-$active" else "sid-${req.id}"
+                // Douyin plays its unnamed 智能 pick unless a definition is asked for.
+                val douyinLadder = req.source == Mode.DOUYIN && req.id.startsWith("dy-")
+                val active = req.quality.ifEmpty { if (douyinLadder) "智能" else "80" }
+                val qualities = when {
+                    req.source == Mode.BILI ->
+                        listOf("80" to "高清 1080P", "64" to "高清 720P", "32" to "清晰 480P").map { (id, label) -> QualityOption(id, label, id == active) }
+                    douyinLadder -> listOf("智能", "1080P", "720P", "540P").map { QualityOption(it, it, it == active) }
+                    else -> emptyList()
+                }
+                val sid = if (req.source == Mode.BILI || douyinLadder) "sid-${req.id}-$active" else "sid-${req.id}"
                 val session = PlaySession(sid, req.source, req.id, streamUrl = server.url("/video").toString(), qualities = qualities)
                 return MockResponse().setBody(CoreJson.encodeToString(session))
             }
@@ -260,6 +277,128 @@ class PlaybackStabilityAndDiagnosticsTest {
         assertEquals("normal_720_0", lowerResolutionQuality(q("智能", "normal_540_0", "normal_720_0", "adapt_1080_1", active = "adapt_1080_1"))?.id)
         assertNull(lowerResolutionQuality(q("智能", "normal_540_0", active = "智能")))
         assertNull(lowerResolutionQuality(q("高清 720P", "清晰 480P", active = "清晰 480P")))
+        // Douyin's 智能 pick names no lines: the stream that failed tells them (#930).
+        val douyin = q("智能", "1080P", "720P", "540P", active = "智能")
+        assertEquals("720P", lowerResolutionQuality(douyin, playingLines = 1080)?.id)
+        assertEquals("540P", lowerResolutionQuality(douyin, playingLines = 720)?.id)
+        assertEquals("720P", lowerResolutionQuality(q("智能", "1080P", "720P", active = "1080P"), playingLines = 2160)?.id)
+    }
+
+    @Test fun douyinFeedBeyondEveryDecoderStepsDownAtOnceAndLaterCardsKeepTheQuality() {
+        val cards = listOf("dy-1", "dy-2").map { MediaCard(Mode.DOUYIN, it) }
+        vm.openCard(cards.first(), cards)
+        waitFor { vm.playback.session?.sessionId == "sid-dy-1-智能" }
+        val pb = vm.playback
+        val player = checkNotNull(pb.player)
+        // M8 tablet (MTK, API 24): no AVC decoder declares High@5.2 (#930).
+        val format = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).setCodecs("avc1.640032")
+            .setWidth(1922).setHeight(1080).build()
+        val failure = ExoPlaybackException.createForRenderer(
+            IllegalStateException("configure 0x80001001"), "MediaCodecVideoRenderer", 0, format,
+            C.FORMAT_EXCEEDS_CAPABILITIES, false, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        )
+        pb.handlePlayerError(failure)
+        waitFor { pb.session?.sessionId == "sid-dy-1-720P" }
+        assertSame(player, pb.player)
+        assertNull(pb.error)
+        assertEquals("当前画质无法解码，已切换至720P", vm.toast?.message)
+        val report = pb.diagnostics.report(RuntimeEnvironment.getApplication())
+        assertTrue("quality_fallback ERROR_CODE_DECODER_INIT_FAILED" in report)
+        assertFalse("codec_recovery" in report)
+        vm.onKey(KeyInput(RemoteKey.DOWN))
+        waitFor { pb.session?.id == "dy-2" }
+        assertEquals("sid-dy-2-720P", pb.session?.sessionId)
+    }
+
+    /**
+     * The Sony BRAVIA's (MT5891, Android 9) AVC decoder as #1030 reports it: 1920×1080 and 720×1280 play,
+     * 1080×1920 does not. Its declared limits are not in the report; a 1280-line height cap models them.
+     */
+    private fun addSonyMtkAvcDecoder() {
+        val format = MediaFormat.createVideoFormat(MimeTypes.VIDEO_H264, 64, 64).apply {
+            setInteger("max-width", 1920)
+            setInteger("max-height", 1280)
+        }
+        ShadowMediaCodecList.addCodec(
+            MediaCodecInfoBuilder.newBuilder().setName("OMX.MTK.VIDEO.DECODER.AVC").setCapabilities(
+                MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder().setMediaFormat(format)
+                    .setProfileLevels(arrayOf(CodecProfileLevel().apply { profile = CodecProfileLevel.AVCProfileHigh; level = CodecProfileLevel.AVCLevel42 }))
+                    .setColorFormats(intArrayOf(android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible))
+                    .build(),
+            ).build(),
+        )
+    }
+
+    private fun avc(width: Int, height: Int) =
+        Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).setWidth(width).setHeight(height).build()
+
+    /** What Media3's video renderer reports as it starts the MTK AVC decoder on [format]. */
+    private fun decodeOnSonyAvc(format: Format) {
+        val collector = checkNotNull(vm.playback.player).analyticsCollector
+        collector.onVideoDecoderInitialized("OMX.MTK.VIDEO.DECODER.AVC", 0, 0)
+        collector.onVideoInputFormatChanged(format, null)
+        ShadowLooper.idleMainLooper()
+    }
+
+    @Test fun decoderSizeIsCheckedAsGivenNotTurnedOnItsSide() {
+        addSonyMtkAvcDecoder()
+        assertEquals(true, decoderTakesSize("OMX.MTK.VIDEO.DECODER.AVC", MimeTypes.VIDEO_H264, 1920, 1080))
+        assertEquals(false, decoderTakesSize("OMX.MTK.VIDEO.DECODER.AVC", MimeTypes.VIDEO_H264, 1080, 1920))
+        assertEquals(true, decoderTakesSize("OMX.MTK.VIDEO.DECODER.AVC", MimeTypes.VIDEO_H264, 720, 1280))
+        assertNull(decoderTakesSize("OMX.unknown.decoder", MimeTypes.VIDEO_H264, 1080, 1920))
+    }
+
+    @Test fun douyinPortrait1080pBeyondTheDecodersHeightStepsDownTo720p() {
+        addSonyMtkAvcDecoder()
+        val cards = listOf("dy-1", "dy-2").map { MediaCard(Mode.DOUYIN, it) }
+        vm.openCard(cards.first(), cards)
+        waitFor { vm.playback.session?.sessionId == "sid-dy-1-智能" }
+        val pb = vm.playback
+        // 智能's HEVC fails on the MTK HEVC decoder; the step down lands on 1080P, served as AVC.
+        val hevc = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H265).setWidth(1440).setHeight(2560).build()
+        pb.handlePlayerError(
+            ExoPlaybackException.createForRenderer(
+                IllegalStateException(), "MediaCodecVideoRenderer", 0, hevc,
+                C.FORMAT_EXCEEDS_CAPABILITIES, false, PlaybackException.ERROR_CODE_DECODING_FAILED,
+            ),
+        )
+        waitFor { pb.session?.sessionId == "sid-dy-1-1080P" }
+        // Landscape 1080P is within the decoder: it plays on.
+        decodeOnSonyAvc(avc(1920, 1080))
+        assertEquals("sid-dy-1-1080P", pb.session?.sessionId)
+        // Portrait 1080×1920 is not, though Media3 accepts it turned on its side.
+        decodeOnSonyAvc(avc(1080, 1920))
+        waitFor { pb.session?.sessionId == "sid-dy-1-720P" }
+        assertEquals("当前画质无法解码，已切换至720P", vm.toast?.message)
+        decodeOnSonyAvc(avc(720, 1280))
+        assertEquals("sid-dy-1-720P", pb.session?.sessionId)
+        val report = pb.diagnostics.report(RuntimeEnvironment.getApplication())
+        assertTrue("decoder_size_unsupported OMX.MTK.VIDEO.DECODER.AVC 1080×1920" in report)
+        assertTrue("quality_fallback DECODER_SIZE_UNSUPPORTED" in report)
+        // Later videos start at the quality the decoder takes.
+        vm.onKey(KeyInput(RemoteKey.DOWN))
+        waitFor { pb.session?.id == "dy-2" }
+        assertEquals("sid-dy-2-720P", pb.session?.sessionId)
+    }
+
+    @Test fun douyinSmartPickBeyondTheDecodersHeightStepsDownTo720p() {
+        addSonyMtkAvcDecoder()
+        vm.play(PlayRequest(Mode.DOUYIN, "dy-1"), live = false)
+        waitFor { vm.playback.session?.sessionId == "sid-dy-1-智能" }
+        decodeOnSonyAvc(avc(1080, 1920))
+        waitFor { vm.playback.session?.sessionId == "sid-dy-1-720P" }
+    }
+
+    @Test fun rebuildTakesTheSurfaceOffTheOldPlayerBeforeReleasingIt() {
+        openVod()
+        val pb = vm.playback
+        val original = checkNotNull(pb.player)
+        original.setVideoSurface(Surface(SurfaceTexture(0)))
+        assertEquals(Size.UNKNOWN, original.surfaceSize)
+        pb.handlePlayerError(PlaybackException("decoder", null, PlaybackException.ERROR_CODE_DECODING_FAILED))
+        ShadowLooper.idleMainLooper()
+        assertNotSame(original, pb.player)
+        assertEquals(Size.ZERO, original.surfaceSize)
     }
 
     @Test fun playOnAFailedStreamRebuildsAndPlaysFromWhereItStopped() {

@@ -24,6 +24,7 @@ const (
 	ModeLive     Mode = "live"
 	ModeFanqie   Mode = "fanqie"
 	ModeXimalaya Mode = "ximalaya"
+	ModeWeread   Mode = "weread"
 	ModeDongpian Mode = "dongpian"
 )
 
@@ -31,7 +32,7 @@ const (
 var builtinModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya}
 
 // AllModes is the default mode order (built-ins plus built-in dongpian plugin).
-var AllModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya, ModeDongpian}
+var AllModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya, ModeWeread, ModeDongpian}
 
 // modes is the default mode list; each Core instance maintains its own dynamic list.
 var modes = AllModes
@@ -63,6 +64,7 @@ type ModeInfo struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 	IconURL      string   `json:"iconUrl,omitempty"`
 	IsPlugin     bool     `json:"isPlugin,omitempty"`
+	Layout       string   `json:"layout,omitempty"` // plugin.Manifest.Layout, e.g. "waterfall"
 }
 
 // Aspect is a card's shape.
@@ -368,6 +370,21 @@ type PlaySession struct {
 	// SeekPreviewEndpoint is where the frames shown over the progress bar
 	// while seeking come from (GET, a SeekPreview), "" when there are none.
 	SeekPreviewEndpoint string `json:"seekPreviewEndpoint,omitempty"`
+	// SkipSegments are the stretches the SponsorBlock community marked
+	// (YouTube), for clients to skip, offer or color by Category.
+	SkipSegments []SkipSegment `json:"skipSegments,omitempty"`
+}
+
+// SkipSegment is a stretch of a video: Action is skip or mute over
+// StartSec..EndSec, poi a highlight at StartSec, full the whole video.
+// Category is SponsorBlock's: sponsor, selfpromo, interaction, intro,
+// outro, preview, music_offtopic, poi_highlight, filler, exclusive_access.
+type SkipSegment struct {
+	ID       string  `json:"id"`
+	Category string  `json:"category"`
+	Action   string  `json:"action"`
+	StartSec float64 `json:"startSec"`
+	EndSec   float64 `json:"endSec"`
 }
 
 // SeekPreview is a video's seek preview: Count small frames of Width×Height
@@ -433,6 +450,8 @@ type Interaction struct {
 	AuthorID string `json:"authorId"`
 	Action   string `json:"action"` // like collect follow coin triple dislike
 	On       bool   `json:"on"`
+	// FolderID names the CollectFolder a collect goes to; "" is the mode's default.
+	FolderID string `json:"folderId,omitempty"`
 }
 
 type DanmakuItem struct {
@@ -456,6 +475,10 @@ type SearchSection struct {
 	NextCursor   string   `json:"nextCursor,omitempty"`
 	LocalType3   []string `json:"localType3,omitempty"`
 	SkippedType3 []string `json:"skippedType3,omitempty"`
+	// Filters are what a single-mode search can be narrowed by, as a feed's
+	// are: the search's filter parameter ("sort=views&type=video") picks
+	// an option of each group.
+	Filters []FilterGroup `json:"filters,omitempty"`
 }
 
 type QRStart struct {
